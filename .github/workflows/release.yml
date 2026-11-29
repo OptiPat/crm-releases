@@ -1,0 +1,345 @@
+# Build Windows + macOS de CRM W.Y.S et publication des releases (installateurs + latest.json).
+# Le code source vit dans le dépôt PRIVÉ OptiPat/crm : ce workflow le récupère au tag demandé
+# (secret CRM_SOURCE_TOKEN, lecture seule) et publie la release ICI, dans le dépôt public,
+# pour que les runners restent gratuits et que l'updater de l'app lise latest.json sans jeton.
+#
+# Déclenchement : scripts/release-tag.ps1 (dépôt crm) pousse le tag puis lance
+#   gh workflow run release.yml -R OptiPat/crm-releases -f tag=vX.Y.Z
+#
+# Builds macOS et Windows EN PARALLÈLE. La release est créée par le seul job macOS
+# (tauri-action) ; l'installateur Windows n'y est envoyé qu'ensuite (publish-windows) :
+# pas de course à la création de release ni sur latest.json (tauri-action #1270).
+# Les journaux d'un build réussi sont effacés par purge-logs.yml (dépôt public).
+
+name: Release CRM W.Y.S
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag du dépôt crm à compiler (ex. v0.5.90)"
+        required: true
+        type: string
+
+run-name: Release ${{ inputs.tag }}
+
+concurrency:
+  group: release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  publish-macos:
+    runs-on: macos-latest
+    # Une première notarisation Apple peut être retenue plusieurs heures pour analyse approfondie.
+    timeout-minutes: 240
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
+
+    steps:
+      - name: Checkout (dépôt privé crm)
+        uses: actions/checkout@v7
+        with:
+          repository: OptiPat/crm
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Vérifier tag vs version (3 fichiers)
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          TAG="${INPUT_TAG#v}"
+          PKG=$(node -p "require('./package.json').version")
+          TAURI=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          CARGO=$(grep -m1 '^version' src-tauri/Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          echo "Tag git: v$TAG"
+          echo "package.json: $PKG | tauri.conf.json: $TAURI | Cargo.toml: $CARGO"
+          for V in "$PKG" "$TAURI" "$CARGO"; do
+            if [ "$TAG" != "$V" ]; then
+              echo "::error::Le tag v$TAG doit correspondre aux 3 versions ($PKG / $TAURI / $CARGO)"
+              exit 1
+            fi
+          done
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Importer le certificat Developer ID
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_P8: ${{ secrets.APPLE_API_KEY_P8 }}
+          KEYCHAIN_PASSWORD: ${{ secrets.KEYCHAIN_PASSWORD }}
+        run: |
+          CERTIFICATE_PATH="$RUNNER_TEMP/developer-id.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          API_KEY_PATH="$RUNNER_TEMP/AuthKey_${APPLE_API_KEY}.p8"
+          printf '%s' "$APPLE_CERTIFICATE" | base64 --decode > "$CERTIFICATE_PATH"
+          printf '%s' "$APPLE_API_KEY_P8" | base64 --decode > "$API_KEY_PATH"
+          chmod 600 "$API_KEY_PATH"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERTIFICATE_PATH" -k "$KEYCHAIN_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          CERT_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F '"' '/Developer ID Application/ { print $2; exit }')
+          test -n "$CERT_IDENTITY"
+          echo "APPLE_SIGNING_IDENTITY=$CERT_IDENTITY" >> "$GITHUB_ENV"
+          echo "APPLE_API_KEY_PATH=$API_KEY_PATH" >> "$GITHUB_ENV"
+          rm -f "$CERTIFICATE_PATH"
+
+      - name: Build & publish release (macOS)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_PATH: ${{ env.APPLE_API_KEY_PATH }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          LICENSE_REGISTRY_URL: ${{ secrets.LICENSE_REGISTRY_URL }}
+          LICENSE_REGISTRY_TOKEN: ${{ secrets.LICENSE_REGISTRY_TOKEN }}
+          LICENSE_SIGNING_SECRET: ${{ secrets.LICENSE_SIGNING_SECRET }}
+          NOTES_REGISTRY_URL: ${{ secrets.NOTES_REGISTRY_URL }}
+          NOTES_REGISTRY_TOKEN: ${{ secrets.NOTES_REGISTRY_TOKEN }}
+        with:
+          projectPath: src-tauri
+          tagName: ${{ inputs.tag }}
+          releaseName: CRM W.Y.S ${{ inputs.tag }}
+          releaseBody: |
+            ## Installation Windows
+            - Télécharger **CRM.W.Y.S_*_x64-setup.exe** ci-dessous
+            - Installer par-dessus l'ancienne version (données conservées)
+            - Ou : ouvrir le CRM → **Paramètres → Mises à jour** → Installer
+
+            ## Installation macOS
+            - Télécharger **CRM.W.Y.S_*_universal.dmg** ci-dessous
+            - Ouvrir le DMG, glisser **CRM W.Y.S** dans Applications
+            - Application signée et notarisée par Apple
+
+            ## Fichiers updater
+            - `latest.json` + `.sig` : mises à jour automatiques dans l'app
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: false
+          # Notes auto = commits de CE dépôt (aucun intérêt) : désactivées.
+          generateReleaseNotes: false
+          retryAttempts: 3
+          tauriScript: npm run tauri
+          args: --target universal-apple-darwin --bundles app,dmg
+
+      - name: Vérifier la signature Developer ID
+        run: |
+          APP_PATH="src-tauri/target/universal-apple-darwin/release/bundle/macos/CRM W.Y.S.app"
+          codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+          codesign -dv --verbose=4 "$APP_PATH"
+          xcrun stapler validate "$APP_PATH"
+
+      - name: Supprimer le Trousseau temporaire
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/build.keychain-db" || true
+          if [ -n "${APPLE_API_KEY_PATH:-}" ]; then
+            rm -f "$APPLE_API_KEY_PATH"
+          fi
+
+      # latest.json macOS dès la fin du build : évite 404 sur /releases/latest/download/
+      # le temps que l'installateur Windows soit envoyé. finalize-updater-json le régénère complet.
+      - name: Publier latest.json macOS (MAJ auto Mac avant build Windows)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          node scripts/ci-merge-latest-json.mjs
+          gh release upload "$RELEASE_TAG" latest.json --clobber
+
+  # Build seul (pas de publication) : tourne en même temps que publish-macos.
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout (dépôt privé crm)
+        uses: actions/checkout@v7
+        with:
+          repository: OptiPat/crm
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Cache NSIS (target/.tauri)
+        uses: actions/cache@v4
+        with:
+          path: src-tauri/target/.tauri
+          key: nsis-tauri-v0.5.3-${{ runner.os }}
+          restore-keys: |
+            nsis-tauri-v0.5.3-${{ runner.os }}
+
+      - name: Pre-cache NSIS (retry si 504 GitHub)
+        shell: pwsh
+        run: .\scripts\ci-precache-nsis.ps1
+
+      - name: Install NASM (legacy Windows build tools)
+        run: |
+          choco install nasm -y --no-progress
+          echo "C:\Program Files\NASM" >> $env:GITHUB_PATH
+        shell: pwsh
+
+      - name: Build Windows (installateur NSIS signé updater)
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          LICENSE_REGISTRY_URL: ${{ secrets.LICENSE_REGISTRY_URL }}
+          LICENSE_REGISTRY_TOKEN: ${{ secrets.LICENSE_REGISTRY_TOKEN }}
+          LICENSE_SIGNING_SECRET: ${{ secrets.LICENSE_SIGNING_SECRET }}
+          NOTES_REGISTRY_URL: ${{ secrets.NOTES_REGISTRY_URL }}
+          NOTES_REGISTRY_TOKEN: ${{ secrets.NOTES_REGISTRY_TOKEN }}
+        run: npm run tauri build -- --bundles nsis
+
+      - name: Conserver l'installateur
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-nsis
+          path: |
+            src-tauri/target/release/bundle/nsis/*_x64-setup.exe
+            src-tauri/target/release/bundle/nsis/*_x64-setup.exe.sig
+          if-no-files-found: error
+          retention-days: 1
+
+  # Envoi sur la release une fois celle-ci créée par publish-macos.
+  publish-windows:
+    needs: [publish-macos, build-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Récupérer l'installateur
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-nsis
+          path: nsis
+
+      - name: Publier sur la release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          shopt -s nullglob
+          files=()
+          for f in nsis/*; do
+            # Même nom que tauri-action (espaces → points), attendu par ci-merge-latest-json.mjs.
+            target="nsis/$(basename "$f" | tr ' ' '.')"
+            if [ "$f" != "$target" ]; then mv "$f" "$target"; fi
+            files+=("$target")
+          done
+          test "${#files[@]}" -eq 2
+          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+
+  # Hors chemin critique : ne retarde pas la release (~5 min de compilation en mode test).
+  test-macos-keychain:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout (dépôt privé crm)
+        uses: actions/checkout@v7
+        with:
+          repository: OptiPat/crm
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Test Trousseau macOS
+        working-directory: src-tauri
+        run: cargo test email::secret_storage::macos_tests
+
+  finalize-updater-json:
+    needs: [publish-macos, publish-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout (dépôt privé crm)
+        uses: actions/checkout@v7
+        with:
+          repository: OptiPat/crm
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Générer latest.json multi-plateformes
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: node scripts/ci-merge-latest-json.mjs
+
+      - name: Publier latest.json sur la release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: gh release upload "$RELEASE_TAG" latest.json --clobber
