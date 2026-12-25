@@ -6,9 +6,12 @@
 # Déclenchement : scripts/release-tag.ps1 (dépôt crm) pousse le tag puis lance
 #   gh workflow run release.yml -R OptiPat/crm-releases -f tag=vX.Y.Z
 #
-# Builds macOS et Windows EN PARALLÈLE. La release est créée par le seul job macOS
-# (tauri-action) ; l'installateur Windows n'y est envoyé qu'ensuite (publish-windows) :
-# pas de course à la création de release ni sur latest.json (tauri-action #1270).
+# Windows et macOS sont INDÉPENDANTS : chacun se compile, puis se met en ligne dès qu'il est prêt
+# (publish-platform.yml). La validation Apple peut durer des heures : elle ne retient pas Windows,
+# et un échec d'un côté n'empêche pas l'autre de sortir.
+# Relancer un seul système : « Re-run failed jobs » sur la page du workflow.
+#
+# Essai à blanc (tout compiler sans rien publier) : ajouter -f essai=true
 # Les journaux d'un build réussi sont effacés par purge-logs.yml (dépôt public).
 
 name: Release CRM W.Y.S
@@ -20,26 +23,25 @@ on:
         description: "Tag du dépôt crm à compiler (ex. v0.5.90)"
         required: true
         type: string
+      essai:
+        description: "Essai à blanc : compiler sans rien publier"
+        required: false
+        default: false
+        type: boolean
 
-run-name: Release ${{ inputs.tag }}
+run-name: ${{ inputs.essai && 'Essai' || 'Release' }} ${{ inputs.tag }}
 
 concurrency:
-  group: release-${{ inputs.tag }}
+  group: release-${{ inputs.tag }}-${{ inputs.essai }}
   cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
-  publish-macos:
-    runs-on: macos-latest
-    # Une première notarisation Apple peut être retenue plusieurs heures pour analyse approfondie.
-    timeout-minutes: 240
-    env:
-      LANG: en_US.UTF-8
-      LC_ALL: en_US.UTF-8
-      MACOSX_DEPLOYMENT_TARGET: "10.15"
-
+  verifier-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout (dépôt privé crm)
         uses: actions/checkout@v7
@@ -66,6 +68,25 @@ jobs:
               exit 1
             fi
           done
+
+  build-macos:
+    needs: verifier-version
+    runs-on: macos-latest
+    # Une première notarisation Apple peut être retenue plusieurs heures pour analyse approfondie.
+    timeout-minutes: 240
+    env:
+      LANG: en_US.UTF-8
+      LC_ALL: en_US.UTF-8
+      MACOSX_DEPLOYMENT_TARGET: "10.15"
+
+    steps:
+      - name: Checkout (dépôt privé crm)
+        uses: actions/checkout@v7
+        with:
+          repository: OptiPat/crm
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          persist-credentials: false
 
       - name: Setup Node
         uses: actions/setup-node@v7
@@ -112,10 +133,10 @@ jobs:
           echo "APPLE_API_KEY_PATH=$API_KEY_PATH" >> "$GITHUB_ENV"
           rm -f "$CERTIFICATE_PATH"
 
-      - name: Build & publish release (macOS)
+      # Sans tagName, tauri-action compile, signe et fait valider par Apple, sans rien publier.
+      - name: Build macOS (signé et notarisé)
         uses: tauri-apps/tauri-action@v0
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           APPLE_SIGNING_IDENTITY: ${{ env.APPLE_SIGNING_IDENTITY }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
@@ -129,26 +150,6 @@ jobs:
           NOTES_REGISTRY_TOKEN: ${{ secrets.NOTES_REGISTRY_TOKEN }}
         with:
           projectPath: src-tauri
-          tagName: ${{ inputs.tag }}
-          releaseName: CRM W.Y.S ${{ inputs.tag }}
-          releaseBody: |
-            ## Installation Windows
-            - Télécharger **CRM.W.Y.S_*_x64-setup.exe** ci-dessous
-            - Installer par-dessus l'ancienne version (données conservées)
-            - Ou : ouvrir le CRM → **Paramètres → Mises à jour** → Installer
-
-            ## Installation macOS
-            - Télécharger **CRM.W.Y.S_*_universal.dmg** ci-dessous
-            - Ouvrir le DMG, glisser **CRM W.Y.S** dans Applications
-            - Application signée et notarisée par Apple
-
-            ## Fichiers updater
-            - `latest.json` + `.sig` : mises à jour automatiques dans l'app
-          releaseDraft: false
-          prerelease: false
-          includeUpdaterJson: false
-          # Notes auto = commits de CE dépôt (aucun intérêt) : désactivées.
-          generateReleaseNotes: false
           retryAttempts: 3
           tauriScript: npm run tauri
           args: --target universal-apple-darwin --bundles app,dmg
@@ -168,21 +169,35 @@ jobs:
             rm -f "$APPLE_API_KEY_PATH"
           fi
 
-      # latest.json macOS dès la fin du build : évite 404 sur /releases/latest/download/
-      # le temps que l'installateur Windows soit envoyé. finalize-updater-json le régénère complet.
-      - name: Publier latest.json macOS (MAJ auto Mac avant build Windows)
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
+      - name: Préparer les fichiers
         run: |
-          node scripts/ci-merge-latest-json.mjs
-          gh release upload "$RELEASE_TAG" latest.json --clobber
+          BUNDLE="src-tauri/target/universal-apple-darwin/release/bundle"
+          VERSION=$(node -p "require('./package.json').version")
+          mkdir publication
+          cp "$BUNDLE/dmg/"*_universal.dmg "publication/CRM.W.Y.S_${VERSION}_universal.dmg"
+          cp "$BUNDLE/macos/CRM W.Y.S.app.tar.gz" "publication/CRM.W.Y.S_universal.app.tar.gz"
+          cp "$BUNDLE/macos/CRM W.Y.S.app.tar.gz.sig" "publication/CRM.W.Y.S_universal.app.tar.gz.sig"
 
-  # Build seul (pas de publication) : tourne en même temps que publish-macos.
+      - name: Conserver les fichiers
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: publication/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-macos:
+    needs: build-macos
+    uses: ./.github/workflows/publish-platform.yml
+    with:
+      tag: ${{ inputs.tag }}
+      artifact: macos
+      fichiers: 3
+      essai: ${{ inputs.essai }}
+    secrets: inherit
+
   build-windows:
+    needs: verifier-version
     runs-on: windows-latest
     timeout-minutes: 90
 
@@ -242,45 +257,32 @@ jobs:
           NOTES_REGISTRY_TOKEN: ${{ secrets.NOTES_REGISTRY_TOKEN }}
         run: npm run tauri build -- --bundles nsis
 
-      - name: Conserver l'installateur
+      - name: Préparer les fichiers
+        shell: bash
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          NSIS="src-tauri/target/release/bundle/nsis"
+          mkdir publication
+          cp "$NSIS/"*_x64-setup.exe "publication/CRM.W.Y.S_${VERSION}_x64-setup.exe"
+          cp "$NSIS/"*_x64-setup.exe.sig "publication/CRM.W.Y.S_${VERSION}_x64-setup.exe.sig"
+
+      - name: Conserver les fichiers
         uses: actions/upload-artifact@v4
         with:
-          name: windows-nsis
-          path: |
-            src-tauri/target/release/bundle/nsis/*_x64-setup.exe
-            src-tauri/target/release/bundle/nsis/*_x64-setup.exe.sig
+          name: windows
+          path: publication/
           if-no-files-found: error
           retention-days: 1
 
-  # Envoi sur la release une fois celle-ci créée par publish-macos.
   publish-windows:
-    needs: [publish-macos, build-windows]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Récupérer l'installateur
-        uses: actions/download-artifact@v4
-        with:
-          name: windows-nsis
-          path: nsis
-
-      - name: Publier sur la release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: |
-          shopt -s nullglob
-          files=()
-          for f in nsis/*; do
-            # Même nom que tauri-action (espaces → points), attendu par ci-merge-latest-json.mjs.
-            target="nsis/$(basename "$f" | tr ' ' '.')"
-            if [ "$f" != "$target" ]; then mv "$f" "$target"; fi
-            files+=("$target")
-          done
-          test "${#files[@]}" -eq 2
-          gh release upload "$RELEASE_TAG" "${files[@]}" --clobber
+    needs: build-windows
+    uses: ./.github/workflows/publish-platform.yml
+    with:
+      tag: ${{ inputs.tag }}
+      artifact: windows
+      fichiers: 2
+      essai: ${{ inputs.essai }}
+    secrets: inherit
 
   # Hors chemin critique : ne retarde pas la release (~5 min de compilation en mode test).
   test-macos-keychain:
@@ -315,31 +317,3 @@ jobs:
       - name: Test Trousseau macOS
         working-directory: src-tauri
         run: cargo test email::secret_storage::macos_tests
-
-  finalize-updater-json:
-    needs: [publish-macos, publish-windows]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - name: Checkout (dépôt privé crm)
-        uses: actions/checkout@v7
-        with:
-          repository: OptiPat/crm
-          ref: ${{ inputs.tag }}
-          token: ${{ secrets.CRM_SOURCE_TOKEN }}
-          persist-credentials: false
-
-      - name: Générer latest.json multi-plateformes
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ inputs.tag }}
-          GITHUB_REPOSITORY: ${{ github.repository }}
-        run: node scripts/ci-merge-latest-json.mjs
-
-      - name: Publier latest.json sur la release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ inputs.tag }}
-        run: gh release upload "$RELEASE_TAG" latest.json --clobber

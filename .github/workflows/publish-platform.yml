@@ -1,0 +1,97 @@
+# Met en ligne UN système (Windows ou macOS) dès que son installateur est prêt.
+# Appelé deux fois par release.yml. Les deux appels passent l'un après l'autre (concurrency) :
+# pas de course à la création de release ni sur latest.json.
+
+name: Publier un système
+
+on:
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+      artifact:
+        description: "Fichiers à publier, déjà nommés comme sur la release"
+        required: true
+        type: string
+      fichiers:
+        description: "Nombre de fichiers attendus"
+        required: true
+        type: number
+      essai:
+        required: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  publier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency:
+      group: publication-${{ inputs.tag }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout (dépôt privé crm)
+        uses: actions/checkout@v7
+        with:
+          repository: OptiPat/crm
+          ref: ${{ inputs.tag }}
+          token: ${{ secrets.CRM_SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Récupérer les fichiers
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ inputs.artifact }}
+          path: publication
+
+      - name: Contrôler les fichiers
+        env:
+          ATTENDUS: ${{ inputs.fichiers }}
+        run: |
+          ls -l publication
+          test "$(find publication -type f -size +0 | wc -l)" -eq "$ATTENDUS"
+
+      - name: Publier
+        if: ${{ !inputs.essai }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          cat > notes.md <<'NOTES'
+          ## Installation Windows
+          - Télécharger **CRM.W.Y.S_*_x64-setup.exe** ci-dessous
+          - Installer par-dessus l'ancienne version (données conservées)
+          - Ou : ouvrir le CRM → **Paramètres → Mises à jour** → Installer
+
+          ## Installation macOS
+          - Télécharger **CRM.W.Y.S_*_universal.dmg** ci-dessous
+          - Ouvrir le DMG, glisser **CRM W.Y.S** dans Applications
+          - Application signée et notarisée par Apple
+          - Pas encore dans la liste ? La version Mac arrive un peu après la version Windows.
+
+          ## Fichiers updater
+          - `latest.json` + `.sig` : mises à jour automatiques dans l'app
+          NOTES
+
+          # Créée sans être « la dernière » : les CRM installés continuent de lire l'ancienne
+          # version tant que celle-ci n'est pas complète pour au moins un système.
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --title "CRM W.Y.S $RELEASE_TAG" --notes-file notes.md --latest=false
+          fi
+          gh release upload "$RELEASE_TAG" publication/* --clobber
+
+          # latest.json : tous les systèmes déjà présents sur la release.
+          node scripts/ci-merge-latest-json.mjs
+          gh release upload "$RELEASE_TAG" latest.json --clobber
+
+          # Relancer une ancienne version ne doit pas la faire repasser devant la plus récente.
+          DERNIERE=$(gh release view --json tagName --jq .tagName)
+          if [ "$(printf '%s\n%s\n' "$DERNIERE" "$RELEASE_TAG" | sort -V | tail -1)" = "$RELEASE_TAG" ]; then
+            gh release edit "$RELEASE_TAG" --latest
+          fi
