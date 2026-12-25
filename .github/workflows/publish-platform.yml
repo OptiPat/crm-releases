@@ -81,8 +81,9 @@ jobs:
 
           # Créée sans être « la dernière » : les CRM installés continuent de lire l'ancienne
           # version tant que celle-ci n'est pas complète pour au moins un système.
+          # --target : le tag vit dans le dépôt privé, il faut le créer ici aussi.
           if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release create "$RELEASE_TAG" --title "CRM W.Y.S $RELEASE_TAG" --notes-file notes.md --latest=false
+            gh release create "$RELEASE_TAG" --title "CRM W.Y.S $RELEASE_TAG" --notes-file notes.md --latest=false --target main
           fi
           gh release upload "$RELEASE_TAG" publication/* --clobber
 
